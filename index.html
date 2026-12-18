@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StageTag AI v2.1 — RODGE Motorsport</title>
+  <title>StageTag AI v2.2 — RODGE Motorsport</title>
   <style>
     :root {
       --bg: #070709;
@@ -59,12 +59,14 @@
     .group-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
     .card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; display: grid; }
-    .thumb { width: 100%; aspect-ratio: 16/10; object-fit: cover; background: #050507; }
+    .thumb-btn { padding: 0; border: 0; border-radius: 0; background: #090a0d; width: 100%; aspect-ratio: 16/10; display: block; }
+    .thumb { width: 100%; height: 100%; object-fit: contain; display: block; }
     .card-body { padding: 10px; display: grid; gap: 6px; }
     .chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .chip { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: #262a34; }
     .chip.comp { background: var(--yellow); color: #09090b; }
     .chip.vrm { border: 1px solid var(--yellow); color: var(--yellow); background: transparent; }
+    .chip.lock { border: 1px solid var(--green); color: var(--green); background: transparent; }
     .conf-hi { color: var(--green); }
     .conf-mid { color: var(--yellow); }
     .conf-lo { color: var(--red); }
@@ -72,11 +74,14 @@
     .err { color: #fca5a5; font-size: 12px; }
     dialog {
       background: var(--panel); color: var(--text); border: 1px solid var(--line);
-      border-radius: 14px; padding: 16px; width: min(520px, 94vw);
+      border-radius: 14px; padding: 16px; width: min(540px, 94vw);
     }
-    dialog::backdrop { background: rgba(0,0,0,0.72); }
+    dialog::backdrop { background: rgba(0,0,0,0.78); }
     .modal-grid { display: grid; gap: 10px; }
     label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+    label.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
+    label.check input { width: auto; }
+    .zoom-img { width: 100%; max-height: 75vh; object-fit: contain; background: #050507; border-radius: 8px; }
     .toast {
       position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
       background: #18181b; color: var(--text); border: 1px solid var(--yellow);
@@ -89,7 +94,7 @@
     <div class="brand">
       <span class="dot"></span>
       <strong>STAGETAG AI</strong>
-      <span class="badge">v2.1</span>
+      <span class="badge">v2.2</span>
       <span class="muted">RODGE Motorsport</span>
     </div>
     <div class="row">
@@ -110,7 +115,7 @@
   <main>
     <div id="dropzone" class="dropzone">
       <p style="margin:0 0 8px;font-size:16px;font-weight:700;">Drop DSLR / Mirrorless JPEGs or select a batch</p>
-      <p class="muted" style="margin:0 0 12px;">Original filenames are preserved. Images are compressed for fast AI reading and queued safely.</p>
+      <p class="muted" style="margin:0 0 12px;">Original filenames are preserved. Tap any thumbnail to inspect the full uncropped frame.</p>
       <div class="row" style="justify-content:center;">
         <button id="btnPickFiles" class="primary">Upload Photos</button>
         <button id="btnPickFolder">Upload Folder</button>
@@ -127,7 +132,7 @@
         </div>
         <div class="row">
           <button id="btnPause" class="ok">Pause Queue</button>
-          <button id="btnRetryFailed">Retry Failed / Review</button>
+          <button id="btnRetryFailed">Retry Unlocked Review</button>
         </div>
       </div>
       <div class="bar"><div id="progressBar"></div></div>
@@ -139,7 +144,7 @@
         <button class="tab" data-view="all">All Shots</button>
         <button class="tab" data-view="review">Needs Review</button>
       </div>
-      <input id="searchBox" type="search" placeholder="Filter car #, VRM, crew, filename..." style="min-width:240px;" />
+      <input id="searchBox" type="search" placeholder="Filter car #, VRM, car model, crew, filename..." style="min-width:260px;" />
     </div>
 
     <div id="results"></div>
@@ -195,8 +200,13 @@
       <h3 style="margin:0;">Edit Shot Metadata</h3>
       <input type="hidden" id="editId" />
       <label>Competition Number <input id="editComp" type="text" placeholder="e.g. 52" /></label>
-      <label>UK Registration (VRM) <input id="editVrm" type="text" placeholder="e.g. WM08PZR" /></label>
+      <label>UK Registration (VRM) <input id="editVrm" type="text" placeholder="e.g. WNX700H" /></label>
+      <label>Car / Model <input id="editCar" type="text" placeholder="e.g. Mini Clubman 1275 GT" /></label>
       <label>Crew / Notes <input id="editCrew" type="text" /></label>
+      <label class="check">
+        <input id="editLocked" type="checkbox" />
+        Lock manual edits (skip during batch Retry Unlocked Review)
+      </label>
       <div class="row" style="justify-content:space-between;">
         <button type="button" id="recheckSingle">Re-Run AI on Shot</button>
         <div class="row">
@@ -207,11 +217,21 @@
     </form>
   </dialog>
 
+  <dialog id="zoomDialog">
+    <form method="dialog" class="modal-grid">
+      <div class="row" style="justify-content:space-between;">
+        <strong id="zoomTitle">Preview</strong>
+        <button value="cancel">Close</button>
+      </div>
+      <img id="zoomImg" class="zoom-img" alt="Full preview" />
+    </form>
+  </dialog>
+
   <div id="toast" class="toast"></div>
 
   <script>
-    const STORAGE_KEY = 'stagetag_v21_cfg';
-    const ENTRIES_KEY = 'stagetag_v21_entries';
+    const STORAGE_KEY = 'stagetag_v22_cfg';
+    const ENTRIES_KEY = 'stagetag_v22_entries';
     const state = {
       cfg: Object.assign({ apiKey: '', model: 'gemini-3.8-flash', concurrency: 1 }, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')),
       entries: JSON.parse(localStorage.getItem(ENTRIES_KEY) || '[]'),
@@ -231,18 +251,10 @@
       clearTimeout(toast._t);
       toast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
     }
-    function baseName(name) {
-      return String(name || '').split(/[\\/]/).pop();
-    }
-    function cleanToken(s) {
-      return String(s || '').replace(/[^A-Za-z0-9_-]/g, '');
-    }
-    function psQuote(s) {
-      return `'${String(s || '').replace(/'/g, "''")}'`;
-    }
-    function normPlate(s) {
-      return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/[O]/g, '0').replace(/[I]/g, '1');
-    }
+    function baseName(name) { return String(name || '').split(/[\\/]/).pop(); }
+    function cleanToken(s) { return String(s || '').replace(/[^A-Za-z0-9_-]/g, ''); }
+    function psQuote(s) { return `'${String(s || '').replace(/'/g, "''")}'`; }
+    function normPlate(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/[O]/g, '0').replace(/[I]/g, '1'); }
     function hamming1(a, b) {
       if (!a || !b || a.length !== b.length) return false;
       let diff = 0;
@@ -257,7 +269,7 @@
       return p ? state.entries.find(e => hamming1(normPlate(e.vrm), p)) || null : null;
     }
 
-    async function fileToCompressedJpeg(file, maxDim = 1400, quality = 0.82) {
+    async function fileToCompressedJpeg(file, maxDim = 1600, quality = 0.85) {
       const bmp = await createImageBitmap(file);
       const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
       const canvas = document.createElement('canvas');
@@ -265,7 +277,7 @@
       canvas.height = Math.max(1, Math.round(bmp.height * scale));
       canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
 
-      const tScale = Math.min(1, 480 / Math.max(bmp.width, bmp.height));
+      const tScale = Math.min(1, 720 / Math.max(bmp.width, bmp.height));
       const thumbCanvas = document.createElement('canvas');
       thumbCanvas.width = Math.max(1, Math.round(bmp.width * tScale));
       thumbCanvas.height = Math.max(1, Math.round(bmp.height * tScale));
@@ -274,7 +286,7 @@
 
       return {
         base64: canvas.toDataURL('image/jpeg', quality).split(',')[1],
-        thumbUrl: thumbCanvas.toDataURL('image/jpeg', 0.75)
+        thumbUrl: thumbCanvas.toDataURL('image/jpeg', 0.82)
       };
     }
 
@@ -288,14 +300,15 @@
         .filter(name => /gemini/i.test(name) && !/tts|imagen|veo|embedding|live/i.test(name));
     }
 
-    async function callGeminiVision(base64Jpeg) {
+    async function callGeminiVision(base64Jpeg, hint = '') {
       const key = state.cfg.apiKey.trim();
       if (!key) throw new Error('Missing Gemini API key in Settings');
       const candidates = [state.cfg.model, 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'];
       const tried = new Set();
       let lastErr = null;
 
-      const prompt = 'Inspect this rally photograph. Return ONLY JSON with keys: comp_no (string or ""), vrm (UK registration plate without spaces or ""), car (short make/model or ""), confidence (0 to 100 integer).';
+      const hintLine = hint ? ` Hint/note from user: ${hint}.` : '';
+      const prompt = `Inspect this rally photograph carefully (including lower valance registration plates and door roundels).${hintLine} Return ONLY JSON with keys: comp_no (string or ""), vrm (UK registration plate without spaces or ""), car (exact make/model/variant or ""), confidence (0 to 100 integer).`;
 
       for (const model of candidates) {
         if (!model || tried.has(model)) continue;
@@ -336,7 +349,8 @@
           id: crypto.randomUUID(),
           filename: baseName(file.webkitRelativePath || file.name),
           file, thumbUrl: '', base64: '',
-          status: 'queued', comp_no: '', vrm: '', car: '', crew: '', confidence: 0, error: ''
+          status: 'queued', comp_no: '', vrm: '', car: '', crew: '',
+          locked: false, confidence: 0, error: ''
         };
         state.items.push(item);
         state.queue.push(item.id);
@@ -367,19 +381,22 @@
           item.base64 = comp.base64;
           item.thumbUrl = comp.thumbUrl;
         }
-        const ai = await callGeminiVision(item.base64);
-        item.comp_no = ai.comp_no;
-        item.vrm = ai.vrm;
-        item.car = ai.car;
+        const hint = item.vrm ? `Known VRM ${item.vrm}` : '';
+        const ai = await callGeminiVision(item.base64, hint);
+        if (!item.locked) {
+          item.comp_no = ai.comp_no || item.comp_no;
+          item.vrm = ai.vrm || item.vrm;
+          item.car = ai.car || item.car;
+        }
         item.confidence = ai.confidence;
         const entry = matchEntry(item.comp_no, item.vrm);
         if (entry) {
-          item.comp_no = item.comp_no || entry.comp_no || '';
-          item.vrm = item.vrm || entry.vrm || '';
-          item.crew = entry.crew || '';
-          item.car = entry.car || item.car;
+          if (!item.comp_no) item.comp_no = entry.comp_no || '';
+          if (!item.vrm) item.vrm = entry.vrm || '';
+          if (!item.crew) item.crew = entry.crew || '';
+          if (!item.locked && entry.car) item.car = entry.car;
         }
-        item.status = (!item.comp_no && !item.vrm) || item.confidence < 65 ? 'review' : 'done';
+        item.status = item.locked || ((!item.comp_no && !item.vrm) ? 'review' : (item.confidence < 65 ? 'review' : 'done'));
       } catch (err) {
         item.status = 'error';
         item.error = err.message || String(err);
@@ -388,12 +405,13 @@
     }
 
     function needsReview(item) {
+      if (item.locked) return false;
       return item.status === 'error' || item.status === 'review' || (!item.comp_no && !item.vrm);
     }
 
     function updateProgress(overrideLabel) {
       const total = state.items.length;
-      const done = state.items.filter(i => i.status === 'done' || i.status === 'review').length;
+      const done = state.items.filter(i => i.status === 'done' || i.status === 'review' || i.locked).length;
       const review = state.items.filter(needsReview).length;
       $('progressBar').style.width = `${total ? Math.round((done / total) * 100) : 0}%`;
       $('queueStatus').textContent = overrideLabel || (state.activeWorkers > 0 ? `Scanning (${state.activeWorkers} active)` : 'Idle');
@@ -402,17 +420,21 @@
 
     function cardHtml(item) {
       const confClass = item.confidence >= 80 ? 'conf-hi' : item.confidence >= 55 ? 'conf-mid' : 'conf-lo';
+      const metaLine = [item.car, item.crew].filter(Boolean).join(' • ');
       return `
         <article class="card">
-          ${item.thumbUrl ? `<img class="thumb" src="${item.thumbUrl}" alt="${item.filename}" />` : `<div class="thumb"></div>`}
+          <button class="thumb-btn" type="button" onclick="openZoom('${item.id}')" title="Tap for full frame">
+            ${item.thumbUrl ? `<img class="thumb" src="${item.thumbUrl}" alt="${item.filename}" />` : ''}
+          </button>
           <div class="card-body">
             <div class="chips">
               <span class="chip comp">#${item.comp_no || '??'}</span>
               ${item.vrm ? `<span class="chip vrm">${item.vrm}</span>` : ''}
+              ${item.locked ? `<span class="chip lock">LOCKED</span>` : ''}
               <span class="muted ${confClass}" style="margin-left:auto;">${item.confidence}%</span>
             </div>
             <div style="font-size:13px;font-weight:600;word-break:break-all;">${item.filename}</div>
-            ${item.crew || item.car ? `<div class="muted">${[item.crew, item.car].filter(Boolean).join(' • ')}</div>` : ''}
+            ${metaLine ? `<div class="muted">${metaLine}</div>` : ''}
             ${item.error ? `<div class="err">${item.error}</div>` : `<div class="muted">${item.status}</div>`}
             <div class="row" style="margin-top:4px;">
               <button onclick="openEdit('${item.id}')">Edit</button>
@@ -429,7 +451,7 @@
       const filtered = state.items.filter(item => {
         if (state.view === 'review' && !needsReview(item)) return false;
         if (!q) return true;
-        return [item.filename, item.comp_no, item.vrm, item.crew, item.car].some(v => String(v || '').toLowerCase().includes(q));
+        return [item.filename, item.comp_no, item.vrm, item.car, item.crew].some(v => String(v || '').toLowerCase().includes(q));
       });
 
       const out = $('results');
@@ -455,18 +477,28 @@
       }
     }
 
+    window.openZoom = (id) => {
+      const item = state.items.find(x => x.id === id);
+      if (!item || !item.thumbUrl) return;
+      $('zoomTitle').textContent = `${item.filename} — #${item.comp_no || '??'} ${item.vrm || ''}`;
+      $('zoomImg').src = item.thumbUrl;
+      $('zoomDialog').showModal();
+    };
     window.openEdit = (id) => {
       const item = state.items.find(x => x.id === id);
       if (!item) return;
       $('editId').value = item.id;
-      $('editComp').value = item.comp_no;
-      $('editVrm').value = item.vrm;
-      $('editCrew').value = item.crew;
+      $('editComp').value = item.comp_no || '';
+      $('editVrm').value = item.vrm || '';
+      $('editCar').value = item.car || '';
+      $('editCrew').value = item.crew || '';
+      $('editLocked').checked = Boolean(item.locked);
       $('editDialog').showModal();
     };
     window.retryOne = (id) => {
       const item = state.items.find(x => x.id === id);
       if (!item || state.queue.includes(id)) return;
+      item.locked = false;
       state.queue.unshift(id);
       pumpQueue();
     };
@@ -554,10 +586,13 @@
       if (!item) return;
       item.comp_no = cleanToken($('editComp').value);
       item.vrm = cleanToken($('editVrm').value).toUpperCase();
+      item.car = $('editCar').value.trim();
       item.crew = $('editCrew').value.trim();
+      item.locked = $('editLocked').checked;
       item.status = 'done';
       item.error = '';
       render();
+      toast('Shot updated');
     };
     $('recheckSingle').onclick = () => { const id = $('editId').value; $('editDialog').close(); window.retryOne(id); };
 
@@ -566,8 +601,8 @@
       e.target.value = '';
       if (!mode) return;
       if (mode === 'csv') {
-        const rows = [['filename', 'comp_no', 'vrm', 'crew', 'car', 'confidence', 'status']];
-        for (const i of state.items) rows.push([i.filename, i.comp_no, i.vrm, i.crew, i.car, i.confidence, i.status]);
+        const rows = [['filename', 'comp_no', 'vrm', 'car', 'crew', 'locked', 'confidence', 'status']];
+        for (const i of state.items) rows.push([i.filename, i.comp_no, i.vrm, i.car, i.crew, i.locked ? 'yes' : 'no', i.confidence, i.status]);
         downloadFile('stagetag-manifest.csv', rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
       } else if (mode === 'json') {
         downloadFile('stagetag-manifest.json', JSON.stringify(state.items.map(({ file, base64, thumbUrl, ...rest }) => rest), null, 2), 'application/json');
