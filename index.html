@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StageTag AI v2.2 — RODGE Motorsport</title>
+  <title>StageTag AI v2.3 — RODGE Motorsport</title>
   <style>
     :root {
       --bg: #070709;
@@ -72,6 +72,7 @@
     .conf-lo { color: var(--red); }
     .muted { color: var(--muted); font-size: 12px; }
     .err { color: #fca5a5; font-size: 12px; }
+    .warn { color: var(--yellow); font-size: 12px; }
     dialog {
       background: var(--panel); color: var(--text); border: 1px solid var(--line);
       border-radius: 14px; padding: 16px; width: min(540px, 94vw);
@@ -94,7 +95,7 @@
     <div class="brand">
       <span class="dot"></span>
       <strong>STAGETAG AI</strong>
-      <span class="badge">v2.2</span>
+      <span class="badge">v2.3</span>
       <span class="muted">RODGE Motorsport</span>
     </div>
     <div class="row">
@@ -185,8 +186,13 @@
 
   <dialog id="entriesDialog">
     <form method="dialog" class="modal-grid">
-      <h3 style="margin:0;">Rally Entry List JSON</h3>
-      <p class="muted" style="margin:0;">Format: <code>[{"comp_no":"52","vrm":"WM08PZR","crew":"Name","car":"Nissan Micra"}]</code></p>
+      <h3 style="margin:0;">Rally Entry List</h3>
+      <p class="muted" style="margin:0;">JSON: <code>[{"comp_no":"52","vrm":"WM08PZR","crew":"Name","car":"Nissan Micra"}]</code><br />
+        Or import a CSV with headers like <code>comp_no, vrm, crew, car</code> (loads into the box below so you can check it, then Save).</p>
+      <div class="row">
+        <button type="button" id="btnImportCsv">Import CSV…</button>
+        <input id="entriesCsv" type="file" accept=".csv,text/csv" hidden />
+      </div>
       <textarea id="entriesTextarea" rows="8" style="background:var(--panel-2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;"></textarea>
       <div class="row" style="justify-content:flex-end;">
         <button value="cancel">Cancel</button>
@@ -230,6 +236,7 @@
   <div id="toast" class="toast"></div>
 
   <script>
+    // Same storage keys as v2.2, so your API key, model and entry list carry over.
     const STORAGE_KEY = 'stagetag_v22_cfg';
     const ENTRIES_KEY = 'stagetag_v22_entries';
     const state = {
@@ -237,6 +244,7 @@
       entries: JSON.parse(localStorage.getItem(ENTRIES_KEY) || '[]'),
       items: [],
       queue: [],
+      seen: new Set(),
       activeWorkers: 0,
       paused: false,
       view: 'by-car',
@@ -244,6 +252,10 @@
     };
 
     const $ = (id) => document.getElementById(id);
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
     function toast(msg) {
       const el = $('toast');
       el.textContent = msg;
@@ -261,44 +273,141 @@
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && ++diff > 1) return false;
       return diff === 1;
     }
+
+    // ---- Entry-list matching -------------------------------------------------
+    // Returns { entry, level, other } where level is:
+    //   confirmed  number AND plate resolve to the same entry
+    //   comp       number matches an entry (plate absent / consistent)
+    //   plate      plate matches an entry exactly (no number read)
+    //   fuzzy      plate is one character off exactly one entry (needs a human check)
+    //   conflict   the signals disagree (needs a human check)
+    //   none       nothing on the list matches
     function matchEntry(compNo, vrm) {
       const c = String(compNo || '').trim();
       const p = normPlate(vrm);
-      const exact = state.entries.find(e => (c && String(e.comp_no).trim() === c) || (p && normPlate(e.vrm) === p));
-      if (exact) return exact;
-      return p ? state.entries.find(e => hamming1(normPlate(e.vrm), p)) || null : null;
+      const byComp = c ? state.entries.find(e => String(e.comp_no).trim() === c) : null;
+      const byPlate = p ? state.entries.find(e => normPlate(e.vrm) === p) : null;
+
+      if (byComp && byPlate) {
+        return byComp === byPlate
+          ? { entry: byComp, level: 'confirmed' }
+          : { entry: null, level: 'conflict', other: byPlate };
+      }
+      if (byComp) {
+        const ep = normPlate(byComp.vrm);
+        if (p && ep && ep !== p && !hamming1(ep, p)) return { entry: null, level: 'conflict', other: byComp };
+        return { entry: byComp, level: 'comp' };
+      }
+      if (byPlate) {
+        if (c) return { entry: null, level: 'conflict', other: byPlate };
+        return { entry: byPlate, level: 'plate' };
+      }
+      if (p) {
+        const near = state.entries.filter(e => hamming1(normPlate(e.vrm), p));
+        if (near.length === 1) {
+          const e = near[0];
+          if (c && String(e.comp_no).trim() !== c) return { entry: null, level: 'conflict', other: e };
+          return { entry: e, level: 'fuzzy' };
+        }
+      }
+      return { entry: null, level: 'none' };
     }
 
-    async function fileToCompressedJpeg(file, maxDim = 1600, quality = 0.85) {
+    // plate -> car number, learned from the entry list first, then from confident shots in this batch
+    function buildPlateMap() {
+      const out = new Map();
+      for (const e of state.entries) if (e.vrm && e.comp_no) out.set(normPlate(e.vrm), String(e.comp_no).trim());
+      const tally = new Map();
+      for (const i of state.items) {
+        if (i.status !== 'done' || !i.comp_no || !i.vrm) continue;
+        const p = normPlate(i.vrm);
+        if (!tally.has(p)) tally.set(p, new Map());
+        const m = tally.get(p);
+        m.set(i.comp_no, (m.get(i.comp_no) || 0) + 1);
+      }
+      for (const [p, m] of tally) {
+        if (out.has(p)) continue;
+        const s = [...m.entries()].sort((a, b) => b[1] - a[1]);
+        if (s.length === 1 || s[0][1] > s[1][1]) out.set(p, s[0][0]);
+      }
+      return out;
+    }
+    function effComp(item, plateMap) {
+      return item.comp_no || (item.vrm ? (plateMap.get(normPlate(item.vrm)) || '') : '');
+    }
+
+    // ---- Image prep ----------------------------------------------------------
+    async function prepareImage(file, maxDim, wantThumb) {
       const bmp = await createImageBitmap(file);
-      const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(bmp.width * scale));
-      canvas.height = Math.max(1, Math.round(bmp.height * scale));
-      canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      try {
+        const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(bmp.width * scale));
+        canvas.height = Math.max(1, Math.round(bmp.height * scale));
+        canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+        const base64 = canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
 
-      const tScale = Math.min(1, 720 / Math.max(bmp.width, bmp.height));
-      const thumbCanvas = document.createElement('canvas');
-      thumbCanvas.width = Math.max(1, Math.round(bmp.width * tScale));
-      thumbCanvas.height = Math.max(1, Math.round(bmp.height * tScale));
-      thumbCanvas.getContext('2d').drawImage(bmp, 0, 0, thumbCanvas.width, thumbCanvas.height);
-      bmp.close();
+        let thumbUrl = '';
+        if (wantThumb) {
+          const tScale = Math.min(1, 720 / Math.max(bmp.width, bmp.height));
+          const tc = document.createElement('canvas');
+          tc.width = Math.max(1, Math.round(bmp.width * tScale));
+          tc.height = Math.max(1, Math.round(bmp.height * tScale));
+          tc.getContext('2d').drawImage(bmp, 0, 0, tc.width, tc.height);
+          const blob = await new Promise(r => tc.toBlob(r, 'image/jpeg', 0.82));
+          if (blob) thumbUrl = URL.createObjectURL(blob);
+        }
+        return { base64, thumbUrl };
+      } finally {
+        bmp.close();
+      }
+    }
 
-      return {
-        base64: canvas.toDataURL('image/jpeg', quality).split(',')[1],
-        thumbUrl: thumbCanvas.toDataURL('image/jpeg', 0.82)
-      };
+    // ---- Gemini --------------------------------------------------------------
+    async function apiError(res) {
+      let msg = '';
+      try { msg = (await res.json())?.error?.message || ''; } catch { /* ignore */ }
+      return new Error(`Gemini HTTP ${res.status}${msg ? ': ' + msg.slice(0, 160) : ''}`);
     }
 
     async function discoverModels(apiKey) {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`);
-      if (!res.ok) throw new Error(`ListModels HTTP ${res.status}`);
+      const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', { headers: { 'x-goog-api-key': apiKey } });
+      if (!res.ok) throw await apiError(res);
       const data = await res.json();
       return (data.models || [])
         .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
         .map(m => m.name.replace(/^models\//, ''))
         .filter(name => /gemini/i.test(name) && !/tts|imagen|veo|embedding|live/i.test(name));
     }
+
+    // POST with back-off on rate limits / transient server errors
+    async function geminiPost(url, key, body) {
+      for (let attempt = 0; ; attempt++) {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body
+        });
+        if ([429, 500, 503].includes(res.status) && attempt < 4) {
+          const ra = Number(res.headers.get('Retry-After'));
+          await sleep((ra > 0 ? ra * 1000 : 1500 * 2 ** attempt) + Math.random() * 400);
+          continue;
+        }
+        return res;
+      }
+    }
+
+    const VISION_SCHEMA = {
+      type: 'OBJECT',
+      properties: {
+        comp_no: { type: 'STRING' },
+        vrm: { type: 'STRING' },
+        car: { type: 'STRING' },
+        confidence: { type: 'INTEGER' },
+        car_count: { type: 'INTEGER' }
+      },
+      required: ['comp_no', 'vrm', 'car', 'confidence']
+    };
 
     async function callGeminiVision(base64Jpeg, hint = '') {
       const key = state.cfg.apiKey.trim();
@@ -308,53 +417,66 @@
       let lastErr = null;
 
       const hintLine = hint ? ` Hint/note from user: ${hint}.` : '';
-      const prompt = `Inspect this rally photograph carefully (including lower valance registration plates and door roundels).${hintLine} Return ONLY JSON with keys: comp_no (string or ""), vrm (UK registration plate without spaces or ""), car (exact make/model/variant or ""), confidence (0 to 100 integer).`;
+      const prompt = `Inspect this rally photograph carefully (including lower valance registration plates and door roundels).${hintLine} Report the main competition car. Return ONLY JSON with keys: comp_no (string or ""), vrm (UK registration plate without spaces or ""), car (exact make/model/variant or ""), confidence (0 to 100 integer), car_count (integer: how many separate cars are clearly visible).`;
+      const body = JSON.stringify({
+        contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: base64Jpeg } }] }],
+        generationConfig: { responseMimeType: 'application/json', responseSchema: VISION_SCHEMA, temperature: 0 }
+      });
 
       for (const model of candidates) {
         if (!model || tried.has(model)) continue;
         tried.add(model);
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: base64Jpeg } }] }],
-            generationConfig: { responseMimeType: 'application/json' }
-          })
-        });
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+        const res = await geminiPost(url, key, body);
         if (res.status === 404) { lastErr = new Error(`Model ${model} returned 404`); continue; }
-        if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+        if (!res.ok) throw await apiError(res);
         const json = await res.json();
         const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-        const parsed = JSON.parse(raw);
+        let parsed;
+        try { parsed = JSON.parse(raw); } catch { throw new Error('Model returned invalid JSON'); }
+        if (Array.isArray(parsed)) parsed = parsed[0] || {};
         if (model !== state.cfg.model) {
           state.cfg.model = model;
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state.cfg));
         }
+        const conf = Number(parsed.confidence);
+        const cars = Number(parsed.car_count);
         return {
           comp_no: cleanToken(parsed.comp_no),
           vrm: cleanToken(parsed.vrm).toUpperCase(),
           car: String(parsed.car || ''),
-          confidence: Number.isFinite(Number(parsed.confidence)) ? Math.max(0, Math.min(100, Number(parsed.confidence))) : 50
+          confidence: Number.isFinite(conf) ? Math.max(0, Math.min(100, conf)) : 50,
+          car_count: Number.isFinite(cars) ? cars : 1
         };
       }
       throw lastErr || new Error('No compatible Gemini vision model found');
     }
 
+    // ---- Queue ---------------------------------------------------------------
     function enqueueFiles(fileList) {
       const files = Array.from(fileList || []).filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(f.name));
       if (!files.length) return;
+      let skipped = 0;
       for (const file of files) {
+        const rawPath = file.webkitRelativePath || '';
+        const dedupeKey = `${rawPath || file.name}|${file.size}|${file.lastModified}`;
+        if (state.seen.has(dedupeKey)) { skipped++; continue; }
+        state.seen.add(dedupeKey);
+        // path relative to the chosen folder, so scripts placed in that folder can find the file
+        const segs = rawPath.split('/');
+        const relPath = segs.length > 1 ? segs.slice(1).join('/') : file.name;
         const item = {
           id: crypto.randomUUID(),
-          filename: baseName(file.webkitRelativePath || file.name),
-          file, thumbUrl: '', base64: '',
-          status: 'queued', comp_no: '', vrm: '', car: '', crew: '',
-          locked: false, confidence: 0, error: ''
+          filename: baseName(rawPath || file.name),
+          relPath,
+          file, thumbUrl: '',
+          status: 'queued', comp_no: '', vrm: '', car: '', crew: '', note: '',
+          locked: false, manual: false, hiRes: false, confidence: 0, error: ''
         };
         state.items.push(item);
         state.queue.push(item.id);
       }
+      if (skipped) toast(`${skipped} duplicate file${skipped === 1 ? '' : 's'} skipped`);
       render();
       pumpQueue();
     }
@@ -374,29 +496,51 @@
     async function processItem(item) {
       item.status = 'scanning';
       item.error = '';
+      item.note = '';
       render();
       try {
-        if (!item.base64 && item.file) {
-          const comp = await fileToCompressedJpeg(item.file);
-          item.base64 = comp.base64;
-          item.thumbUrl = comp.thumbUrl;
-        }
-        const hint = item.vrm ? `Known VRM ${item.vrm}` : '';
-        const ai = await callGeminiVision(item.base64, hint);
+        if (!item.file) throw new Error('Original file is no longer available');
+        const prep = await prepareImage(item.file, item.hiRes ? 2560 : 2048, !item.thumbUrl);
+        if (prep.thumbUrl) item.thumbUrl = prep.thumbUrl;
+
+        const hint = item.manual && item.vrm ? `Known VRM ${item.vrm}` : '';
+        const ai = await callGeminiVision(prep.base64, hint);
+
         if (!item.locked) {
           item.comp_no = ai.comp_no || item.comp_no;
           item.vrm = ai.vrm || item.vrm;
           item.car = ai.car || item.car;
         }
         item.confidence = ai.confidence;
-        const entry = matchEntry(item.comp_no, item.vrm);
-        if (entry) {
-          if (!item.comp_no) item.comp_no = entry.comp_no || '';
-          if (!item.vrm) item.vrm = entry.vrm || '';
-          if (!item.crew) item.crew = entry.crew || '';
-          if (!item.locked && entry.car) item.car = entry.car;
+
+        const notes = [];
+        let forceReview = false;
+        if (ai.car_count > 1) { notes.push(`${ai.car_count} cars in frame — check assignment`); forceReview = true; }
+
+        const m = matchEntry(item.comp_no, item.vrm);
+        const e = m.entry;
+        if (m.level === 'conflict') {
+          const o = m.other;
+          notes.push(`Number/plate disagree with entry list${o ? ` (see #${o.comp_no} ${o.vrm || ''})` : ''}`);
+          forceReview = true;
+          item.confidence = Math.min(item.confidence, 50);
+        } else if (m.level === 'fuzzy') {
+          notes.push(`Plate is a near-match to #${e.comp_no} ${e.vrm} — confirm`);
+          forceReview = true;
+        } else if (e) {
+          if (!item.locked) {
+            if (!item.comp_no) item.comp_no = cleanToken(e.comp_no);
+            if (e.vrm && (!item.vrm || hamming1(normPlate(e.vrm), normPlate(item.vrm)))) item.vrm = cleanToken(e.vrm).toUpperCase();
+            if (e.car) item.car = e.car;
+          }
+          if (!item.crew) item.crew = e.crew || '';
+          if (m.level === 'confirmed') item.confidence = Math.max(item.confidence, 90);
         }
-        item.status = item.locked || ((!item.comp_no && !item.vrm) ? 'review' : (item.confidence < 65 ? 'review' : 'done'));
+
+        item.note = notes.join(' • ');
+        item.status = item.locked
+          ? 'done'
+          : (((!item.comp_no && !item.vrm) || item.confidence < 65 || forceReview) ? 'review' : 'done');
       } catch (err) {
         item.status = 'error';
         item.error = err.message || String(err);
@@ -406,36 +550,39 @@
 
     function needsReview(item) {
       if (item.locked) return false;
+      if (item.status === 'queued' || item.status === 'scanning') return false;
       return item.status === 'error' || item.status === 'review' || (!item.comp_no && !item.vrm);
     }
 
     function updateProgress(overrideLabel) {
       const total = state.items.length;
-      const done = state.items.filter(i => i.status === 'done' || i.status === 'review' || i.locked).length;
+      const finished = state.items.filter(i => ['done', 'review', 'error'].includes(i.status) || i.locked).length;
       const review = state.items.filter(needsReview).length;
-      $('progressBar').style.width = `${total ? Math.round((done / total) * 100) : 0}%`;
+      $('progressBar').style.width = `${total ? Math.round((finished / total) * 100) : 0}%`;
       $('queueStatus').textContent = overrideLabel || (state.activeWorkers > 0 ? `Scanning (${state.activeWorkers} active)` : 'Idle');
-      $('queueCounts').textContent = `${state.queue.length} queued • ${done}/${total} processed • ${review} review`;
+      $('queueCounts').textContent = `${state.queue.length} queued • ${finished}/${total} processed • ${review} review`;
     }
 
+    // ---- Rendering -----------------------------------------------------------
     function cardHtml(item) {
       const confClass = item.confidence >= 80 ? 'conf-hi' : item.confidence >= 55 ? 'conf-mid' : 'conf-lo';
       const metaLine = [item.car, item.crew].filter(Boolean).join(' • ');
       return `
         <article class="card">
           <button class="thumb-btn" type="button" onclick="openZoom('${item.id}')" title="Tap for full frame">
-            ${item.thumbUrl ? `<img class="thumb" src="${item.thumbUrl}" alt="${item.filename}" />` : ''}
+            ${item.thumbUrl ? `<img class="thumb" loading="lazy" src="${item.thumbUrl}" alt="${esc(item.filename)}" />` : ''}
           </button>
           <div class="card-body">
             <div class="chips">
-              <span class="chip comp">#${item.comp_no || '??'}</span>
-              ${item.vrm ? `<span class="chip vrm">${item.vrm}</span>` : ''}
+              <span class="chip comp">#${esc(item.comp_no || '??')}</span>
+              ${item.vrm ? `<span class="chip vrm">${esc(item.vrm)}</span>` : ''}
               ${item.locked ? `<span class="chip lock">LOCKED</span>` : ''}
               <span class="muted ${confClass}" style="margin-left:auto;">${item.confidence}%</span>
             </div>
-            <div style="font-size:13px;font-weight:600;word-break:break-all;">${item.filename}</div>
-            ${metaLine ? `<div class="muted">${metaLine}</div>` : ''}
-            ${item.error ? `<div class="err">${item.error}</div>` : `<div class="muted">${item.status}</div>`}
+            <div style="font-size:13px;font-weight:600;word-break:break-all;">${esc(item.filename)}</div>
+            ${metaLine ? `<div class="muted">${esc(metaLine)}</div>` : ''}
+            ${item.note ? `<div class="warn">${esc(item.note)}</div>` : ''}
+            ${item.error ? `<div class="err">${esc(item.error)}</div>` : `<div class="muted">${esc(item.status)}</div>`}
             <div class="row" style="margin-top:4px;">
               <button onclick="openEdit('${item.id}')">Edit</button>
               <button onclick="retryOne('${item.id}')">AI Re-Check</button>
@@ -444,7 +591,15 @@
         </article>`;
     }
 
+    // Batched: many state changes in one frame produce one DOM rebuild
+    let renderQueued = false;
     function render() {
+      if (renderQueued) return;
+      renderQueued = true;
+      requestAnimationFrame(() => { renderQueued = false; renderNow(); });
+    }
+
+    function renderNow() {
       updateProgress();
       $('entryCount').textContent = state.entries.length;
       const q = state.search.trim().toLowerCase();
@@ -460,30 +615,49 @@
         return;
       }
 
+      const byName = (a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true });
+
       if (state.view === 'by-car') {
+        const pm = buildPlateMap();
         const groups = new Map();
         for (const item of filtered) {
-          const key = item.comp_no ? `Car #${item.comp_no}` : (item.vrm ? `Plate ${item.vrm}` : 'Unassigned / Review');
-          if (!groups.has(key)) groups.set(key, []);
-          groups.get(key).push(item);
+          const comp = effComp(item, pm);
+          let key, rank, sort;
+          if (comp) { key = `Car #${comp}`; rank = 0; sort = comp; }
+          else if (item.vrm) { key = `Plate ${item.vrm}`; rank = 1; sort = item.vrm; }
+          else { key = 'Unassigned / Review'; rank = 2; sort = ''; }
+          if (!groups.has(key)) groups.set(key, { title: key, rank, sort, list: [] });
+          groups.get(key).list.push(item);
         }
-        out.innerHTML = Array.from(groups.entries()).map(([title, list]) => `
+        const ordered = [...groups.values()].sort((a, b) =>
+          a.rank - b.rank || a.sort.localeCompare(b.sort, undefined, { numeric: true }));
+        out.innerHTML = ordered.map(g => `
           <section class="group">
-            <div class="group-head"><strong>${title}</strong><span class="muted">${list.length} shots</span></div>
-            <div class="grid">${list.map(cardHtml).join('')}</div>
+            <div class="group-head"><strong>${esc(g.title)}</strong><span class="muted">${g.list.length} shots</span></div>
+            <div class="grid">${g.list.sort(byName).map(cardHtml).join('')}</div>
           </section>`).join('');
       } else {
-        out.innerHTML = `<div class="grid">${filtered.map(cardHtml).join('')}</div>`;
+        out.innerHTML = `<div class="grid">${filtered.slice().sort(byName).map(cardHtml).join('')}</div>`;
       }
     }
 
+    // ---- Item actions --------------------------------------------------------
+    let zoomObjectUrl = '';
     window.openZoom = (id) => {
       const item = state.items.find(x => x.id === id);
-      if (!item || !item.thumbUrl) return;
+      if (!item) return;
+      let src = item.thumbUrl;
+      if (item.file) { zoomObjectUrl = URL.createObjectURL(item.file); src = zoomObjectUrl; }
+      if (!src) return;
       $('zoomTitle').textContent = `${item.filename} — #${item.comp_no || '??'} ${item.vrm || ''}`;
-      $('zoomImg').src = item.thumbUrl;
+      $('zoomImg').src = src;
       $('zoomDialog').showModal();
     };
+    $('zoomDialog').addEventListener('close', () => {
+      $('zoomImg').removeAttribute('src');
+      if (zoomObjectUrl) { URL.revokeObjectURL(zoomObjectUrl); zoomObjectUrl = ''; }
+    });
+
     window.openEdit = (id) => {
       const item = state.items.find(x => x.id === id);
       if (!item) return;
@@ -497,9 +671,12 @@
     };
     window.retryOne = (id) => {
       const item = state.items.find(x => x.id === id);
-      if (!item || state.queue.includes(id)) return;
-      item.locked = false;
+      if (!item || item.status === 'scanning' || state.queue.includes(id)) return;
+      if (item.locked) { toast('Shot is locked — untick Lock in Edit first'); return; }
+      item.hiRes = true; // a manual re-check gets the higher-resolution pass
+      item.status = 'queued';
       state.queue.unshift(id);
+      render();
       pumpQueue();
     };
 
@@ -512,10 +689,11 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 1500);
     }
 
+    // ---- Wiring --------------------------------------------------------------
     $('btnPickFiles').onclick = () => $('fileInput').click();
     $('btnPickFolder').onclick = () => $('folderInput').click();
-    $('fileInput').onchange = (e) => enqueueFiles(e.target.files);
-    $('folderInput').onchange = (e) => enqueueFiles(e.target.files);
+    $('fileInput').onchange = (e) => { enqueueFiles(e.target.files); e.target.value = ''; };
+    $('folderInput').onchange = (e) => { enqueueFiles(e.target.files); e.target.value = ''; };
 
     const dz = $('dropzone');
     ['dragenter', 'dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
@@ -538,7 +716,13 @@
       pumpQueue();
     };
     $('btnRetryFailed').onclick = () => {
-      for (const i of state.items.filter(needsReview)) if (!state.queue.includes(i.id)) state.queue.push(i.id);
+      for (const i of state.items.filter(needsReview)) {
+        if (state.queue.includes(i.id)) continue;
+        if (i.status === 'review') i.hiRes = true; // second look at higher resolution
+        i.status = 'queued';
+        state.queue.push(i.id);
+      }
+      render();
       pumpQueue();
     };
 
@@ -563,22 +747,79 @@
       $('modelDiscoveryNote').textContent = 'Checking active models...';
       try {
         const models = await discoverModels(key);
-        $('modelSelect').innerHTML = models.map(m => `<option value="${m}">${m}</option>`).join('');
+        $('modelSelect').innerHTML = models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
         $('modelDiscoveryNote').textContent = `Found ${models.length} models: ${models.slice(0, 5).join(', ')}`;
       } catch (e) { $('modelDiscoveryNote').textContent = `Failed: ${e.message}`; }
     };
+
+    // ---- Entry list ----------------------------------------------------------
+    function parseCsv(text) {
+      const rows = [];
+      let row = [], cur = '', quoted = false;
+      text = String(text).replace(/^\uFEFF/, '');
+      const endRow = () => { row.push(cur); cur = ''; if (row.some(c => c.trim() !== '')) rows.push(row); row = []; };
+      for (let k = 0; k < text.length; k++) {
+        const ch = text[k];
+        if (quoted) {
+          if (ch === '"') { if (text[k + 1] === '"') { cur += '"'; k++; } else quoted = false; }
+          else cur += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ',') { row.push(cur); cur = ''; }
+        else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[k + 1] === '\n') k++; endRow(); }
+        else cur += ch;
+      }
+      endRow();
+      return rows;
+    }
+    function csvToEntries(text) {
+      const rows = parseCsv(text);
+      if (rows.length < 2) throw new Error('CSV needs a header row and at least one entry');
+      const norm = (h) => String(h).toLowerCase().replace(/[^a-z0-9]/g, '');
+      const head = rows[0].map(norm);
+      const find = (aliases) => head.findIndex(h => aliases.includes(h));
+      const idx = {
+        comp_no: find(['compno', 'no', 'number', 'carno', 'carnumber', 'raceno', 'competitionnumber', 'num']),
+        vrm: find(['vrm', 'reg', 'registration', 'regno', 'plate', 'numberplate']),
+        crew: find(['crew', 'driver', 'names', 'entrant', 'drivercodriver']),
+        car: find(['car', 'model', 'make', 'vehicle', 'carmodel'])
+      };
+      if (idx.comp_no < 0 && idx.vrm < 0) throw new Error('No car number or registration column found');
+      const get = (r, i) => (i >= 0 ? String(r[i] ?? '').trim() : '');
+      return rows.slice(1).map(r => ({
+        comp_no: cleanToken(get(r, idx.comp_no)),
+        vrm: get(r, idx.vrm).toUpperCase().replace(/\s+/g, ''),
+        crew: get(r, idx.crew),
+        car: get(r, idx.car)
+      })).filter(e => e.comp_no || e.vrm);
+    }
 
     $('btnEntries').onclick = () => {
       $('entriesTextarea').value = JSON.stringify(state.entries, null, 2);
       $('entriesDialog').showModal();
     };
-    $('saveEntries').onclick = () => {
+    $('btnImportCsv').onclick = () => $('entriesCsv').click();
+    $('entriesCsv').onchange = async (e) => {
+      const f = e.target.files[0];
+      e.target.value = '';
+      if (!f) return;
       try {
-        state.entries = JSON.parse($('entriesTextarea').value || '[]');
+        const entries = csvToEntries(await f.text());
+        $('entriesTextarea').value = JSON.stringify(entries, null, 2);
+        toast(`${entries.length} entries loaded — press Save Entries to keep them`);
+      } catch (err) { toast(`CSV import failed: ${err.message}`); }
+    };
+    $('saveEntries').onclick = (ev) => {
+      try {
+        const parsed = JSON.parse($('entriesTextarea').value || '[]');
+        if (!Array.isArray(parsed)) throw new Error('not an array');
+        state.entries = parsed.filter(e => e && typeof e === 'object');
         localStorage.setItem(ENTRIES_KEY, JSON.stringify(state.entries));
         render();
         toast('Entry list saved');
-      } catch { toast('Invalid JSON'); }
+      } catch {
+        ev.preventDefault(); // keep the dialog open so edits aren't lost
+        toast('Invalid JSON — entries not saved');
+      }
     };
 
     $('saveEdit').onclick = () => {
@@ -589,61 +830,104 @@
       item.car = $('editCar').value.trim();
       item.crew = $('editCrew').value.trim();
       item.locked = $('editLocked').checked;
+      item.manual = true;
       item.status = 'done';
+      item.note = '';
       item.error = '';
       render();
       toast('Shot updated');
     };
     $('recheckSingle').onclick = () => { const id = $('editId').value; $('editDialog').close(); window.retryOne(id); };
 
+    // ---- Export --------------------------------------------------------------
+    function csvCell(v) {
+      let s = String(v ?? '');
+      if (/^[=+\-@]/.test(s)) s = "'" + s; // stop spreadsheet formula injection
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+
+    // One row per shot: where it lives (relative to the folder the script sits in), where it goes, and its new name.
+    function buildExportRows() {
+      const pm = buildPlateMap();
+      const used = new Set();
+      return state.items.map(i => {
+        const comp = cleanToken(effComp(i, pm));
+        const folder = comp ? `Car_${comp}` : 'Needs_Review';
+        const prefix = [comp, cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
+        const leaf = baseName(i.relPath || i.filename).replace(/"/g, '');
+        let dest = `${prefix}_${leaf}`;
+        for (let n = 2; used.has(`${folder}/${dest}`.toLowerCase()); n++) dest = `${prefix}_${n}_${leaf}`;
+        used.add(`${folder}/${dest}`.toLowerCase());
+        return { rel: (i.relPath || i.filename).replace(/"/g, ''), folder, dest, comp };
+      });
+    }
+
     $('exportSelect').onchange = (e) => {
       const mode = e.target.value;
       e.target.value = '';
       if (!mode) return;
+      if (!state.items.length) return toast('Nothing to export yet');
+
       if (mode === 'csv') {
-        const rows = [['filename', 'comp_no', 'vrm', 'car', 'crew', 'locked', 'confidence', 'status']];
-        for (const i of state.items) rows.push([i.filename, i.comp_no, i.vrm, i.car, i.crew, i.locked ? 'yes' : 'no', i.confidence, i.status]);
-        downloadFile('stagetag-manifest.csv', rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
+        const pm = buildPlateMap();
+        const rows = [['filename', 'path', 'comp_no', 'resolved_comp', 'vrm', 'car', 'crew', 'locked', 'confidence', 'status', 'note']];
+        for (const i of state.items) rows.push([i.filename, i.relPath, i.comp_no, effComp(i, pm), i.vrm, i.car, i.crew, i.locked ? 'yes' : 'no', i.confidence, i.status, i.note]);
+        downloadFile('stagetag-manifest.csv', '\uFEFF' + rows.map(r => r.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
       } else if (mode === 'json') {
-        downloadFile('stagetag-manifest.json', JSON.stringify(state.items.map(({ file, base64, thumbUrl, ...rest }) => rest), null, 2), 'application/json');
+        downloadFile('stagetag-manifest.json', JSON.stringify(state.items.map(({ file, thumbUrl, ...rest }) => rest), null, 2), 'application/json');
       } else if (mode === 'ps1') {
         const lines = [
           "$ErrorActionPreference = 'Stop'",
           "$base = Split-Path -Parent $MyInvocation.MyCommand.Path",
           "$sortedRoot = Join-Path $base 'Sorted'",
           "New-Item -ItemType Directory -Force -Path $sortedRoot | Out-Null",
+          "$copied = 0; $missing = 0",
           "$rows = @("
         ];
-        for (const i of state.items) {
-          const folder = i.comp_no ? `Car_${cleanToken(i.comp_no)}` : 'Needs_Review';
-          const prefix = [cleanToken(i.comp_no), cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
-          lines.push(`  @{ File = ${psQuote(i.filename)}; Folder = ${psQuote(folder)}; Prefix = ${psQuote(prefix)} }`);
-        }
-        lines.push(")", "foreach ($r in $rows) {", "  $src = Join-Path $base (Split-Path -Leaf $r.File)", "  if (Test-Path -LiteralPath $src) {", "    $destDir = Join-Path $sortedRoot $r.Folder", "    New-Item -ItemType Directory -Force -Path $destDir | Out-Null", "    Copy-Item -LiteralPath $src -Destination (Join-Path $destDir ($r.Prefix + '_' + (Split-Path -Leaf $r.File))) -Force", "  }", "}");
-        downloadFile('sort_photos.ps1', lines.join('\r\n'));
+        for (const r of buildExportRows()) lines.push(`  @{ File = ${psQuote(r.rel)}; Folder = ${psQuote(r.folder)}; Dest = ${psQuote(r.dest)} }`);
+        lines.push(
+          ")",
+          "foreach ($r in $rows) {",
+          "  $src = Join-Path $base $r.File",
+          "  if (Test-Path -LiteralPath $src) {",
+          "    $destDir = Join-Path $sortedRoot $r.Folder",
+          "    New-Item -ItemType Directory -Force -Path $destDir | Out-Null",
+          "    Copy-Item -LiteralPath $src -Destination (Join-Path $destDir $r.Dest) -Force",
+          "    $copied++",
+          "  } else { $missing++ }",
+          "}",
+          "Write-Host \"Copied $copied file(s); $missing not found next to this script.\""
+        );
+        // UTF-8 BOM so Windows PowerShell 5.1 reads accented filenames correctly
+        downloadFile('sort_photos.ps1', '\uFEFF' + lines.join('\r\n'));
       } else if (mode === 'bat') {
-        const lines = ['@echo off', 'mkdir Sorted 2>nul'];
-        for (const i of state.items) {
-          const folder = i.comp_no ? `Car_${cleanToken(i.comp_no)}` : 'Needs_Review';
-          const prefix = [cleanToken(i.comp_no), cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
-          const safeName = i.filename.replace(/"/g, '');
-          lines.push(`if exist "${safeName}" ( mkdir "Sorted\\${folder}" 2>nul & copy /Y "${safeName}" "Sorted\\${folder}\\${prefix}_${safeName}" >nul )`);
+        const bs = (s) => s.replace(/\//g, '\\').replace(/%/g, '%%');
+        const lines = ['@echo off', 'chcp 65001 >nul', 'mkdir Sorted 2>nul'];
+        for (const r of buildExportRows()) {
+          lines.push(`if exist "${bs(r.rel)}" ( mkdir "Sorted\\${r.folder}" 2>nul & copy /Y "${bs(r.rel)}" "Sorted\\${r.folder}\\${r.dest.replace(/%/g, '%%')}" >nul )`);
         }
+        lines.push('echo Done.');
         downloadFile('sort_photos.bat', lines.join('\r\n'));
       } else if (mode === 'sh') {
+        const sq = (s) => s.replace(/'/g, "'\\''");
         const lines = ['#!/usr/bin/env bash', 'set -euo pipefail', 'mkdir -p Sorted'];
-        for (const i of state.items) {
-          const folder = i.comp_no ? `Car_${cleanToken(i.comp_no)}` : 'Needs_Review';
-          const prefix = [cleanToken(i.comp_no), cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
-          const safeName = i.filename.replace(/'/g, "'\\''");
-          lines.push(`[ -f '${safeName}' ] && mkdir -p 'Sorted/${folder}' && cp -- '${safeName}' 'Sorted/${folder}/${prefix}_${safeName}'`);
+        for (const r of buildExportRows()) {
+          lines.push(`if [ -f '${sq(r.rel)}' ]; then mkdir -p 'Sorted/${r.folder}' && cp -- '${sq(r.rel)}' 'Sorted/${r.folder}/${sq(r.dest)}'; fi`);
         }
-        downloadFile('sort_photos.sh', lines.join('\n'));
+        lines.push('echo Done.');
+        downloadFile('sort_photos.sh', lines.join('\n') + '\n');
       }
     };
 
-    $('btnClear').onclick = () => { state.items = []; state.queue = []; render(); };
-    render();
+    $('btnClear').onclick = () => {
+      if (state.items.length && !confirm(`Clear all ${state.items.length} shots from this session? Your original files are not touched.`)) return;
+      for (const i of state.items) if (i.thumbUrl) URL.revokeObjectURL(i.thumbUrl);
+      state.items = [];
+      state.queue = [];
+      state.seen = new Set();
+      render();
+    };
+    renderNow();
   </script>
 </body>
 </html>
