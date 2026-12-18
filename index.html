@@ -263,6 +263,8 @@
       clearTimeout(toast._t);
       toast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
     }
+    // API keys are plain printable ASCII; strip any invisible/odd characters picked up when pasting
+    function cleanKey(s) { return String(s || '').replace(/[^\x21-\x7E]/g, ''); }
     function baseName(name) { return String(name || '').split(/[\\/]/).pop(); }
     function cleanToken(s) { return String(s || '').replace(/[^A-Za-z0-9_-]/g, ''); }
     function psQuote(s) { return `'${String(s || '').replace(/'/g, "''")}'`; }
@@ -410,7 +412,7 @@
     };
 
     async function callGeminiVision(base64Jpeg, hint = '') {
-      const key = state.cfg.apiKey.trim();
+      const key = cleanKey(state.cfg.apiKey);
       if (!key) throw new Error('Missing Gemini API key in Settings');
       const candidates = [state.cfg.model, 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'];
       const tried = new Set();
@@ -734,7 +736,7 @@
       $('settingsDialog').showModal();
     };
     $('saveSettings').onclick = () => {
-      state.cfg.apiKey = $('apiKeyInput').value.trim();
+      state.cfg.apiKey = cleanKey($('apiKeyInput').value);
       state.cfg.model = $('modelSelect').value;
       state.cfg.concurrency = Number($('concurrencySelect').value || 1);
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state.cfg));
@@ -742,7 +744,7 @@
       pumpQueue();
     };
     $('btnDiscoverModels').onclick = async () => {
-      const key = $('apiKeyInput').value.trim();
+      const key = cleanKey($('apiKeyInput').value);
       if (!key) return toast('Enter an API key first');
       $('modelDiscoveryNote').textContent = 'Checking active models...';
       try {
