@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StageTag AI v2.0 — RODGE Motorsport</title>
+  <title>StageTag AI v2.1 — RODGE Motorsport</title>
   <style>
     :root {
       --bg: #070709;
@@ -31,7 +31,7 @@
       border-bottom: 1px solid var(--line);
       backdrop-filter: blur(8px);
     }
-    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--yellow); }
     .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--panel-2); color: var(--yellow); border: 1px solid var(--line); }
     .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -45,7 +45,7 @@
     button.danger { border-color: var(--red); color: #fca5a5; }
     main { max-width: 1280px; margin: 0 auto; padding: 16px; display: grid; gap: 14px; }
     .dropzone {
-      border: 2px dashed #3b4254; border-radius: 14px; padding: 28px 18px;
+      border: 2px dashed #3b4254; border-radius: 14px; padding: 24px 18px;
       text-align: center; background: var(--panel); transition: border-color .15s, background .15s;
     }
     .dropzone.drag { border-color: var(--yellow); background: #17160d; }
@@ -89,17 +89,21 @@
     <div class="brand">
       <span class="dot"></span>
       <strong>STAGETAG AI</strong>
-      <span class="badge">v2.0 BATCH</span>
+      <span class="badge">v2.1</span>
       <span class="muted">RODGE Motorsport</span>
     </div>
     <div class="row">
       <button id="btnSettings">Settings &amp; AI</button>
-      <button id="btnEntries">Entry JSON (<span id="entryCount">0</span>)</button>
-      <button id="btnCsv">Export CSV</button>
-      <button id="btnJson">Export JSON</button>
-      <button id="btnBat">Rename .BAT</button>
-      <button id="btnSh">Rename .SH</button>
-      <button id="btnClear" class="danger">Clear All</button>
+      <button id="btnEntries">Entries (<span id="entryCount">0</span>)</button>
+      <select id="exportSelect" aria-label="Export manifest or sort script">
+        <option value="">Export...</option>
+        <option value="csv">Manifest (.CSV)</option>
+        <option value="json">Manifest (.JSON)</option>
+        <option value="ps1">Windows Script (.PS1)</option>
+        <option value="bat">Windows Legacy (.BAT)</option>
+        <option value="sh">Mac / Linux Script (.SH)</option>
+      </select>
+      <button id="btnClear" class="danger">Clear</button>
     </div>
   </header>
 
@@ -119,7 +123,7 @@
       <div class="controls">
         <div class="row">
           <strong id="queueStatus">Idle</strong>
-          <span id="queueCounts" class="muted">0 queued • 0 done • 0 review</span>
+          <span id="queueCounts" class="muted">0 queued • 0/0 processed • 0 review</span>
         </div>
         <div class="row">
           <button id="btnPause" class="ok">Pause Queue</button>
@@ -206,8 +210,8 @@
   <div id="toast" class="toast"></div>
 
   <script>
-    const STORAGE_KEY = 'stagetag_v2_cfg';
-    const ENTRIES_KEY = 'stagetag_v2_entries';
+    const STORAGE_KEY = 'stagetag_v21_cfg';
+    const ENTRIES_KEY = 'stagetag_v21_entries';
     const state = {
       cfg: Object.assign({ apiKey: '', model: 'gemini-3.8-flash', concurrency: 1 }, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')),
       entries: JSON.parse(localStorage.getItem(ENTRIES_KEY) || '[]'),
@@ -227,32 +231,51 @@
       clearTimeout(toast._t);
       toast._t = setTimeout(() => { el.style.display = 'none'; }, 3200);
     }
+    function baseName(name) {
+      return String(name || '').split(/[\\/]/).pop();
+    }
+    function cleanToken(s) {
+      return String(s || '').replace(/[^A-Za-z0-9_-]/g, '');
+    }
+    function psQuote(s) {
+      return `'${String(s || '').replace(/'/g, "''")}'`;
+    }
     function normPlate(s) {
-      return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0');
+      return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/[O]/g, '0').replace(/[I]/g, '1');
+    }
+    function hamming1(a, b) {
+      if (!a || !b || a.length !== b.length) return false;
+      let diff = 0;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && ++diff > 1) return false;
+      return diff === 1;
     }
     function matchEntry(compNo, vrm) {
       const c = String(compNo || '').trim();
       const p = normPlate(vrm);
-      return state.entries.find(e => (c && String(e.comp_no).trim() === c) || (p && normPlate(e.vrm) === p)) || null;
+      const exact = state.entries.find(e => (c && String(e.comp_no).trim() === c) || (p && normPlate(e.vrm) === p));
+      if (exact) return exact;
+      return p ? state.entries.find(e => hamming1(normPlate(e.vrm), p)) || null : null;
     }
 
     async function fileToCompressedJpeg(file, maxDim = 1400, quality = 0.82) {
       const bmp = await createImageBitmap(file);
       const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-      const w = Math.max(1, Math.round(bmp.width * scale));
-      const h = Math.max(1, Math.round(bmp.height * scale));
       const canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = h;
-      canvas.getContext('2d').drawImage(bmp, 0, 0, w, h);
-      const thumbCanvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bmp.width * scale));
+      canvas.height = Math.max(1, Math.round(bmp.height * scale));
+      canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+
       const tScale = Math.min(1, 480 / Math.max(bmp.width, bmp.height));
+      const thumbCanvas = document.createElement('canvas');
       thumbCanvas.width = Math.max(1, Math.round(bmp.width * tScale));
       thumbCanvas.height = Math.max(1, Math.round(bmp.height * tScale));
       thumbCanvas.getContext('2d').drawImage(bmp, 0, 0, thumbCanvas.width, thumbCanvas.height);
       bmp.close();
-      const dataUrl = canvas.toDataURL('image/jpeg', quality);
-      const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.75);
-      return { base64: dataUrl.split(',')[1], thumbUrl };
+
+      return {
+        base64: canvas.toDataURL('image/jpeg', quality).split(',')[1],
+        thumbUrl: thumbCanvas.toDataURL('image/jpeg', 0.75)
+      };
     }
 
     async function discoverModels(apiKey) {
@@ -282,19 +305,11 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            contents: [{
-              parts: [
-                { text: prompt },
-                { inlineData: { mimeType: 'image/jpeg', data: base64Jpeg } }
-              ]
-            }],
+            contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: base64Jpeg } }] }],
             generationConfig: { responseMimeType: 'application/json' }
           })
         });
-        if (res.status === 404) {
-          lastErr = new Error(`Model ${model} returned 404`);
-          continue;
-        }
+        if (res.status === 404) { lastErr = new Error(`Model ${model} returned 404`); continue; }
         if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
         const json = await res.json();
         const raw = json?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
@@ -304,8 +319,8 @@
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state.cfg));
         }
         return {
-          comp_no: String(parsed.comp_no || '').replace(/[^A-Z0-9]/gi, ''),
-          vrm: String(parsed.vrm || '').toUpperCase().replace(/[^A-Z0-9]/g, ''),
+          comp_no: cleanToken(parsed.comp_no),
+          vrm: cleanToken(parsed.vrm).toUpperCase(),
           car: String(parsed.car || ''),
           confidence: Number.isFinite(Number(parsed.confidence)) ? Math.max(0, Math.min(100, Number(parsed.confidence))) : 50
         };
@@ -319,17 +334,9 @@
       for (const file of files) {
         const item = {
           id: crypto.randomUUID(),
-          filename: file.name,
-          file,
-          thumbUrl: '',
-          base64: '',
-          status: 'queued',
-          comp_no: '',
-          vrm: '',
-          car: '',
-          crew: '',
-          confidence: 0,
-          error: ''
+          filename: baseName(file.webkitRelativePath || file.name),
+          file, thumbUrl: '', base64: '',
+          status: 'queued', comp_no: '', vrm: '', car: '', crew: '', confidence: 0, error: ''
         };
         state.items.push(item);
         state.queue.push(item.id);
@@ -345,10 +352,7 @@
         const item = state.items.find(x => x.id === id);
         if (!item) continue;
         state.activeWorkers++;
-        processItem(item).finally(() => {
-          state.activeWorkers--;
-          pumpQueue();
-        });
+        processItem(item).finally(() => { state.activeWorkers--; pumpQueue(); });
       }
       updateProgress();
     }
@@ -391,8 +395,7 @@
       const total = state.items.length;
       const done = state.items.filter(i => i.status === 'done' || i.status === 'review').length;
       const review = state.items.filter(needsReview).length;
-      const pct = total ? Math.round((done / total) * 100) : 0;
-      $('progressBar').style.width = `${pct}%`;
+      $('progressBar').style.width = `${total ? Math.round((done / total) * 100) : 0}%`;
       $('queueStatus').textContent = overrideLabel || (state.activeWorkers > 0 ? `Scanning (${state.activeWorkers} active)` : 'Idle');
       $('queueCounts').textContent = `${state.queue.length} queued • ${done}/${total} processed • ${review} review`;
     }
@@ -463,8 +466,8 @@
     };
     window.retryOne = (id) => {
       const item = state.items.find(x => x.id === id);
-      if (!item) return;
-      if (!state.queue.includes(id)) state.queue.unshift(id);
+      if (!item || state.queue.includes(id)) return;
+      state.queue.unshift(id);
       pumpQueue();
     };
 
@@ -503,8 +506,7 @@
       pumpQueue();
     };
     $('btnRetryFailed').onclick = () => {
-      const targets = state.items.filter(needsReview).map(i => i.id);
-      for (const id of targets) if (!state.queue.includes(id)) state.queue.push(id);
+      for (const i of state.items.filter(needsReview)) if (!state.queue.includes(i.id)) state.queue.push(i.id);
       pumpQueue();
     };
 
@@ -529,12 +531,9 @@
       $('modelDiscoveryNote').textContent = 'Checking active models...';
       try {
         const models = await discoverModels(key);
-        const sel = $('modelSelect');
-        sel.innerHTML = models.map(m => `<option value="${m}">${m}</option>`).join('');
+        $('modelSelect').innerHTML = models.map(m => `<option value="${m}">${m}</option>`).join('');
         $('modelDiscoveryNote').textContent = `Found ${models.length} models: ${models.slice(0, 5).join(', ')}`;
-      } catch (e) {
-        $('modelDiscoveryNote').textContent = `Failed: ${e.message}`;
-      }
+      } catch (e) { $('modelDiscoveryNote').textContent = `Failed: ${e.message}`; }
     };
 
     $('btnEntries').onclick = () => {
@@ -553,45 +552,62 @@
     $('saveEdit').onclick = () => {
       const item = state.items.find(x => x.id === $('editId').value);
       if (!item) return;
-      item.comp_no = $('editComp').value.trim();
-      item.vrm = $('editVrm').value.trim().toUpperCase();
+      item.comp_no = cleanToken($('editComp').value);
+      item.vrm = cleanToken($('editVrm').value).toUpperCase();
       item.crew = $('editCrew').value.trim();
       item.status = 'done';
       item.error = '';
       render();
     };
-    $('recheckSingle').onclick = () => {
-      const id = $('editId').value;
-      $('editDialog').close();
-      window.retryOne(id);
+    $('recheckSingle').onclick = () => { const id = $('editId').value; $('editDialog').close(); window.retryOne(id); };
+
+    $('exportSelect').onchange = (e) => {
+      const mode = e.target.value;
+      e.target.value = '';
+      if (!mode) return;
+      if (mode === 'csv') {
+        const rows = [['filename', 'comp_no', 'vrm', 'crew', 'car', 'confidence', 'status']];
+        for (const i of state.items) rows.push([i.filename, i.comp_no, i.vrm, i.crew, i.car, i.confidence, i.status]);
+        downloadFile('stagetag-manifest.csv', rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
+      } else if (mode === 'json') {
+        downloadFile('stagetag-manifest.json', JSON.stringify(state.items.map(({ file, base64, thumbUrl, ...rest }) => rest), null, 2), 'application/json');
+      } else if (mode === 'ps1') {
+        const lines = [
+          "$ErrorActionPreference = 'Stop'",
+          "$base = Split-Path -Parent $MyInvocation.MyCommand.Path",
+          "$sortedRoot = Join-Path $base 'Sorted'",
+          "New-Item -ItemType Directory -Force -Path $sortedRoot | Out-Null",
+          "$rows = @("
+        ];
+        for (const i of state.items) {
+          const folder = i.comp_no ? `Car_${cleanToken(i.comp_no)}` : 'Needs_Review';
+          const prefix = [cleanToken(i.comp_no), cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
+          lines.push(`  @{ File = ${psQuote(i.filename)}; Folder = ${psQuote(folder)}; Prefix = ${psQuote(prefix)} }`);
+        }
+        lines.push(")", "foreach ($r in $rows) {", "  $src = Join-Path $base (Split-Path -Leaf $r.File)", "  if (Test-Path -LiteralPath $src) {", "    $destDir = Join-Path $sortedRoot $r.Folder", "    New-Item -ItemType Directory -Force -Path $destDir | Out-Null", "    Copy-Item -LiteralPath $src -Destination (Join-Path $destDir ($r.Prefix + '_' + (Split-Path -Leaf $r.File))) -Force", "  }", "}");
+        downloadFile('sort_photos.ps1', lines.join('\r\n'));
+      } else if (mode === 'bat') {
+        const lines = ['@echo off', 'mkdir Sorted 2>nul'];
+        for (const i of state.items) {
+          const folder = i.comp_no ? `Car_${cleanToken(i.comp_no)}` : 'Needs_Review';
+          const prefix = [cleanToken(i.comp_no), cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
+          const safeName = i.filename.replace(/"/g, '');
+          lines.push(`if exist "${safeName}" ( mkdir "Sorted\\${folder}" 2>nul & copy /Y "${safeName}" "Sorted\\${folder}\\${prefix}_${safeName}" >nul )`);
+        }
+        downloadFile('sort_photos.bat', lines.join('\r\n'));
+      } else if (mode === 'sh') {
+        const lines = ['#!/usr/bin/env bash', 'set -euo pipefail', 'mkdir -p Sorted'];
+        for (const i of state.items) {
+          const folder = i.comp_no ? `Car_${cleanToken(i.comp_no)}` : 'Needs_Review';
+          const prefix = [cleanToken(i.comp_no), cleanToken(i.vrm)].filter(Boolean).join('_') || 'REVIEW';
+          const safeName = i.filename.replace(/'/g, "'\\''");
+          lines.push(`[ -f '${safeName}' ] && mkdir -p 'Sorted/${folder}' && cp -- '${safeName}' 'Sorted/${folder}/${prefix}_${safeName}'`);
+        }
+        downloadFile('sort_photos.sh', lines.join('\n'));
+      }
     };
 
-    $('btnCsv').onclick = () => {
-      const rows = [['filename', 'comp_no', 'vrm', 'crew', 'car', 'confidence', 'status']];
-      for (const i of state.items) rows.push([i.filename, i.comp_no, i.vrm, i.crew, i.car, i.confidence, i.status]);
-      downloadFile('stagetag-manifest.csv', rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
-    };
-    $('btnJson').onclick = () => downloadFile('stagetag-manifest.json', JSON.stringify(state.items.map(({ file, base64, thumbUrl, ...rest }) => rest), null, 2), 'application/json');
-    $('btnBat').onclick = () => {
-      const lines = ['@echo off', 'mkdir Sorted 2>nul'];
-      for (const i of state.items) {
-        const folder = i.comp_no ? `Car_${i.comp_no}` : 'Needs_Review';
-        const prefix = [i.comp_no, i.vrm].filter(Boolean).join('_') || 'REVIEW';
-        lines.push(`if exist "${i.filename}" ( mkdir "Sorted\\${folder}" 2>nul & copy /Y "${i.filename}" "Sorted\\${folder}\\${prefix}_${i.filename}" >nul )`);
-      }
-      downloadFile('sort_photos.bat', lines.join('\r\n'));
-    };
-    $('btnSh').onclick = () => {
-      const lines = ['#!/usr/bin/env bash', 'set -e', 'mkdir -p Sorted'];
-      for (const i of state.items) {
-        const folder = i.comp_no ? `Car_${i.comp_no}` : 'Needs_Review';
-        const prefix = [i.comp_no, i.vrm].filter(Boolean).join('_') || 'REVIEW';
-        lines.push(`[ -f "${i.filename}" ] && mkdir -p "Sorted/${folder}" && cp "${i.filename}" "Sorted/${folder}/${prefix}_${i.filename}"`);
-      }
-      downloadFile('sort_photos.sh', lines.join('\n'));
-    };
     $('btnClear').onclick = () => { state.items = []; state.queue = []; render(); };
-
     render();
   </script>
 </body>
