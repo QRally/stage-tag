@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StageTag AI v2.3 — RODGE Motorsport</title>
+  <title>StageTag AI v2.4 — RODGE Motorsport</title>
   <style>
     :root {
       --bg: #070709;
@@ -95,7 +95,7 @@
     <div class="brand">
       <span class="dot"></span>
       <strong>STAGETAG AI</strong>
-      <span class="badge">v2.3</span>
+      <span class="badge">v2.4</span>
       <span class="muted">RODGE Motorsport</span>
     </div>
     <div class="row">
@@ -230,6 +230,13 @@
         <button value="cancel">Close</button>
       </div>
       <img id="zoomImg" class="zoom-img" alt="Full preview" />
+      <div id="zoomNote" class="warn"></div>
+      <div class="row" style="justify-content:space-between;">
+        <button type="button" id="zoomPrev">◀ Prev</button>
+        <button type="button" id="zoomRotate">⟳ Rotate</button>
+        <button type="button" id="zoomEdit">Edit</button>
+        <button type="button" id="zoomNext">Next ▶</button>
+      </div>
     </form>
   </dialog>
 
@@ -239,12 +246,17 @@
     // Same storage keys as v2.2, so your API key, model and entry list carry over.
     const STORAGE_KEY = 'stagetag_v22_cfg';
     const ENTRIES_KEY = 'stagetag_v22_entries';
+    const RESULTS_KEY = 'stagetag_v24_results';
     const state = {
       cfg: Object.assign({ apiKey: '', model: 'gemini-3.8-flash', concurrency: 1 }, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}')),
       entries: JSON.parse(localStorage.getItem(ENTRIES_KEY) || '[]'),
       items: [],
       queue: [],
       seen: new Set(),
+      saved: (() => { try { return JSON.parse(localStorage.getItem(RESULTS_KEY) || '{}') || {}; } catch { return {}; } })(),
+      thumbQueue: [],
+      viewIds: [],
+      zoomId: '',
       activeWorkers: 0,
       paused: false,
       view: 'by-car',
@@ -339,27 +351,55 @@
     }
 
     // ---- Image prep ----------------------------------------------------------
-    async function prepareImage(file, maxDim, wantThumb) {
+    // Draw the bitmap rotated clockwise by rot (0/90/180/270), scaled so the longest side <= maxDim
+    function drawRotated(bmp, maxDim, rot) {
+      const swap = rot === 90 || rot === 270;
+      const w = swap ? bmp.height : bmp.width;
+      const h = swap ? bmp.width : bmp.height;
+      const scale = Math.min(1, maxDim / Math.max(w, h));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(bmp, -(bmp.width * scale) / 2, -(bmp.height * scale) / 2, bmp.width * scale, bmp.height * scale);
+      return canvas;
+    }
+    const canvasToBlob = (canvas, q) => new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
+
+    async function makeThumbUrl(file, rot) {
       const bmp = await createImageBitmap(file);
       try {
-        const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(bmp.width * scale));
-        canvas.height = Math.max(1, Math.round(bmp.height * scale));
-        canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
-        const base64 = canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+        const blob = await canvasToBlob(drawRotated(bmp, 720, rot || 0), 0.82);
+        return blob ? URL.createObjectURL(blob) : '';
+      } finally {
+        bmp.close();
+      }
+    }
 
+    async function prepareImage(file, maxDim, wantThumb, rot) {
+      const bmp = await createImageBitmap(file);
+      try {
+        const base64 = drawRotated(bmp, maxDim, rot || 0).toDataURL('image/jpeg', 0.85).split(',')[1];
         let thumbUrl = '';
         if (wantThumb) {
-          const tScale = Math.min(1, 720 / Math.max(bmp.width, bmp.height));
-          const tc = document.createElement('canvas');
-          tc.width = Math.max(1, Math.round(bmp.width * tScale));
-          tc.height = Math.max(1, Math.round(bmp.height * tScale));
-          tc.getContext('2d').drawImage(bmp, 0, 0, tc.width, tc.height);
-          const blob = await new Promise(r => tc.toBlob(r, 'image/jpeg', 0.82));
+          const blob = await canvasToBlob(drawRotated(bmp, 720, rot || 0), 0.82);
           if (blob) thumbUrl = URL.createObjectURL(blob);
         }
         return { base64, thumbUrl };
+      } finally {
+        bmp.close();
+      }
+    }
+
+    // Full-size view (up to 2560px when rotated; the untouched original when not)
+    async function rotatedZoomUrl(file, rot) {
+      if (!rot) return URL.createObjectURL(file);
+      const bmp = await createImageBitmap(file);
+      try {
+        const blob = await canvasToBlob(drawRotated(bmp, 2560, rot), 0.9);
+        return URL.createObjectURL(blob);
       } finally {
         bmp.close();
       }
@@ -406,7 +446,8 @@
         vrm: { type: 'STRING' },
         car: { type: 'STRING' },
         confidence: { type: 'INTEGER' },
-        car_count: { type: 'INTEGER' }
+        car_count: { type: 'INTEGER' },
+        rotate_cw: { type: 'INTEGER' }
       },
       required: ['comp_no', 'vrm', 'car', 'confidence']
     };
@@ -419,7 +460,7 @@
       let lastErr = null;
 
       const hintLine = hint ? ` Hint/note from user: ${hint}.` : '';
-      const prompt = `Inspect this rally photograph carefully (including lower valance registration plates and door roundels).${hintLine} Report the main competition car. Return ONLY JSON with keys: comp_no (string or ""), vrm (UK registration plate without spaces or ""), car (exact make/model/variant or ""), confidence (0 to 100 integer), car_count (integer: how many separate cars are clearly visible).`;
+      const prompt = `Inspect this rally photograph carefully (including lower valance registration plates and door roundels).${hintLine} Report the main competition car. Return ONLY JSON with keys: comp_no (string or ""), vrm (UK registration plate without spaces or ""), car (exact make/model/variant or ""), confidence (0 to 100 integer), car_count (integer: how many separate cars are clearly visible), rotate_cw (0, 90, 180 or 270: degrees clockwise the image must be turned to appear upright; scanned prints are often sideways).`;
       const body = JSON.stringify({
         contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: base64Jpeg } }] }],
         generationConfig: { responseMimeType: 'application/json', responseSchema: VISION_SCHEMA, temperature: 0 }
@@ -448,7 +489,8 @@
           vrm: cleanToken(parsed.vrm).toUpperCase(),
           car: String(parsed.car || ''),
           confidence: Number.isFinite(conf) ? Math.max(0, Math.min(100, conf)) : 50,
-          car_count: Number.isFinite(cars) ? cars : 1
+          car_count: Number.isFinite(cars) ? cars : 1,
+          rotate_cw: [90, 180, 270].includes(Number(parsed.rotate_cw)) ? Number(parsed.rotate_cw) : 0
         };
       }
       throw lastErr || new Error('No compatible Gemini vision model found');
@@ -458,7 +500,7 @@
     function enqueueFiles(fileList) {
       const files = Array.from(fileList || []).filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(f.name));
       if (!files.length) return;
-      let skipped = 0;
+      let skipped = 0, restored = 0;
       for (const file of files) {
         const rawPath = file.webkitRelativePath || '';
         const dedupeKey = `${rawPath || file.name}|${file.size}|${file.lastModified}`;
@@ -471,15 +513,28 @@
           id: crypto.randomUUID(),
           filename: baseName(rawPath || file.name),
           relPath,
+          key: dedupeKey,
           file, thumbUrl: '',
           status: 'queued', comp_no: '', vrm: '', car: '', crew: '', note: '',
-          locked: false, manual: false, hiRes: false, confidence: 0, error: ''
+          locked: false, manual: false, hiRes: false, rot: 0, rotManual: false, confidence: 0, error: ''
         };
+        const saved = state.saved[dedupeKey];
         state.items.push(item);
-        state.queue.push(item.id);
+        if (saved) {
+          // seen in an earlier session: restore the result, no AI call needed
+          Object.assign(item, saved, { error: '' });
+          state.thumbQueue.push(item.id);
+          restored++;
+        } else {
+          state.queue.push(item.id);
+        }
       }
-      if (skipped) toast(`${skipped} duplicate file${skipped === 1 ? '' : 's'} skipped`);
+      const msgs = [];
+      if (restored) msgs.push(`${restored} restored from saved results`);
+      if (skipped) msgs.push(`${skipped} duplicate${skipped === 1 ? '' : 's'} skipped`);
+      if (msgs.length) toast(msgs.join(' • '));
       render();
+      thumbLoop();
       pumpQueue();
     }
 
@@ -502,7 +557,7 @@
       render();
       try {
         if (!item.file) throw new Error('Original file is no longer available');
-        const prep = await prepareImage(item.file, item.hiRes ? 2560 : 2048, !item.thumbUrl);
+        const prep = await prepareImage(item.file, item.hiRes ? 2560 : 2048, !item.thumbUrl, item.rot);
         if (prep.thumbUrl) item.thumbUrl = prep.thumbUrl;
 
         const hint = item.manual && item.vrm ? `Known VRM ${item.vrm}` : '';
@@ -514,6 +569,14 @@
           item.car = ai.car || item.car;
         }
         item.confidence = ai.confidence;
+
+        // The model says the picture is sideways/upside-down: turn it (a manual rotation always wins)
+        if (!item.rotManual && ai.rotate_cw) {
+          item.rot = (item.rot + ai.rotate_cw) % 360;
+          const url = await makeThumbUrl(item.file, item.rot);
+          if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
+          item.thumbUrl = url;
+        }
 
         const notes = [];
         let forceReview = false;
@@ -588,6 +651,7 @@
             <div class="row" style="margin-top:4px;">
               <button onclick="openEdit('${item.id}')">Edit</button>
               <button onclick="retryOne('${item.id}')">AI Re-Check</button>
+              <button onclick="rotateOne('${item.id}')" title="Rotate 90° clockwise" aria-label="Rotate">⟳</button>
             </div>
           </div>
         </article>`;
@@ -603,6 +667,7 @@
 
     function renderNow() {
       updateProgress();
+      scheduleSave();
       $('entryCount').textContent = state.entries.length;
       const q = state.search.trim().toLowerCase();
       const filtered = state.items.filter(item => {
@@ -613,6 +678,7 @@
 
       const out = $('results');
       if (!filtered.length) {
+        state.viewIds = [];
         out.innerHTML = `<p class="muted">No matching shots yet. Drop JPEGs above to start.</p>`;
         return;
       }
@@ -633,32 +699,110 @@
         }
         const ordered = [...groups.values()].sort((a, b) =>
           a.rank - b.rank || a.sort.localeCompare(b.sort, undefined, { numeric: true }));
+        ordered.forEach(g => g.list.sort(byName));
+        state.viewIds = ordered.flatMap(g => g.list.map(i => i.id));
         out.innerHTML = ordered.map(g => `
           <section class="group">
             <div class="group-head"><strong>${esc(g.title)}</strong><span class="muted">${g.list.length} shots</span></div>
             <div class="grid">${g.list.sort(byName).map(cardHtml).join('')}</div>
           </section>`).join('');
       } else {
-        out.innerHTML = `<div class="grid">${filtered.slice().sort(byName).map(cardHtml).join('')}</div>`;
+        const sorted = filtered.slice().sort(byName);
+        state.viewIds = sorted.map(i => i.id);
+        out.innerHTML = `<div class="grid">${sorted.map(cardHtml).join('')}</div>`;
       }
     }
 
     // ---- Item actions --------------------------------------------------------
+    // ---- Zoom / review ------------------------------------------------------
     let zoomObjectUrl = '';
-    window.openZoom = (id) => {
+    function revokeZoomUrl() { if (zoomObjectUrl) { URL.revokeObjectURL(zoomObjectUrl); zoomObjectUrl = ''; } }
+
+    async function showZoom(id) {
       const item = state.items.find(x => x.id === id);
       if (!item) return;
-      let src = item.thumbUrl;
-      if (item.file) { zoomObjectUrl = URL.createObjectURL(item.file); src = zoomObjectUrl; }
-      if (!src) return;
+      state.zoomId = id;
       $('zoomTitle').textContent = `${item.filename} — #${item.comp_no || '??'} ${item.vrm || ''}`;
-      $('zoomImg').src = src;
-      $('zoomDialog').showModal();
+      $('zoomNote').textContent = item.note || '';
+      const idx = state.viewIds.indexOf(id);
+      $('zoomPrev').disabled = idx <= 0;
+      $('zoomNext').disabled = idx < 0 || idx >= state.viewIds.length - 1;
+      try {
+        if (!item.file) throw new Error('no file');
+        const url = await rotatedZoomUrl(item.file, item.rot);
+        if (state.zoomId !== id) { URL.revokeObjectURL(url); return; } // user already moved on
+        revokeZoomUrl();
+        zoomObjectUrl = url;
+        $('zoomImg').src = url;
+      } catch {
+        if (item.thumbUrl && state.zoomId === id) $('zoomImg').src = item.thumbUrl;
+      }
+    }
+    window.openZoom = async (id) => {
+      await showZoom(id);
+      if (!$('zoomDialog').open) $('zoomDialog').showModal();
     };
+    function zoomStep(d) {
+      const next = state.viewIds[state.viewIds.indexOf(state.zoomId) + d];
+      if (next) showZoom(next);
+    }
+    $('zoomPrev').onclick = () => zoomStep(-1);
+    $('zoomNext').onclick = () => zoomStep(1);
+    $('zoomRotate').onclick = () => window.rotateOne(state.zoomId);
+    $('zoomEdit').onclick = () => { const id = state.zoomId; $('zoomDialog').close(); window.openEdit(id); };
+    document.addEventListener('keydown', (e) => {
+      if (!$('zoomDialog').open) return;
+      if (e.key === 'ArrowLeft') zoomStep(-1);
+      else if (e.key === 'ArrowRight') zoomStep(1);
+    });
     $('zoomDialog').addEventListener('close', () => {
       $('zoomImg').removeAttribute('src');
-      if (zoomObjectUrl) { URL.revokeObjectURL(zoomObjectUrl); zoomObjectUrl = ''; }
+      revokeZoomUrl();
+      state.zoomId = '';
     });
+
+    window.rotateOne = async (id) => {
+      const item = state.items.find(x => x.id === id);
+      if (!item || !item.file) return;
+      item.rot = ((item.rot || 0) + 90) % 360;
+      item.rotManual = true; // the AI won't override a rotation you chose
+      const rot = item.rot;
+      try {
+        const url = await makeThumbUrl(item.file, rot);
+        if (item.rot !== rot) { URL.revokeObjectURL(url); return; } // tapped again meanwhile
+        if (item.thumbUrl) URL.revokeObjectURL(item.thumbUrl);
+        item.thumbUrl = url;
+      } catch { toast('Could not rotate this image'); }
+      render();
+      if (state.zoomId === id) showZoom(id);
+    };
+
+    // ---- Saved results + background thumbnails -----------------------------------
+    let saveTimer = 0;
+    function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveResults, 600); }
+    function saveResults() {
+      for (const i of state.items) {
+        if (!i.key || !['done', 'review'].includes(i.status)) continue;
+        state.saved[i.key] = {
+          status: i.status, comp_no: i.comp_no, vrm: i.vrm, car: i.car, crew: i.crew, note: i.note,
+          confidence: i.confidence, locked: i.locked, manual: i.manual, hiRes: i.hiRes, rot: i.rot, rotManual: i.rotManual
+        };
+      }
+      try { localStorage.setItem(RESULTS_KEY, JSON.stringify(state.saved)); } catch { /* storage full: results still live in this session */ }
+    }
+
+    let thumbRunning = false;
+    async function thumbLoop() {
+      if (thumbRunning) return;
+      thumbRunning = true;
+      while (state.thumbQueue.length) {
+        const item = state.items.find(x => x.id === state.thumbQueue.shift());
+        if (!item || item.thumbUrl || !item.file) continue;
+        try { item.thumbUrl = await makeThumbUrl(item.file, item.rot); render(); } catch { /* skip */ }
+        await sleep(0);
+      }
+      thumbRunning = false;
+    }
 
     window.openEdit = (id) => {
       const item = state.items.find(x => x.id === id);
@@ -922,14 +1066,22 @@
     };
 
     $('btnClear').onclick = () => {
-      if (state.items.length && !confirm(`Clear all ${state.items.length} shots from this session? Your original files are not touched.`)) return;
+      const n = state.items.length, savedN = Object.keys(state.saved).length;
+      if ((n || savedN) && !confirm(`Clear ${n} shot${n === 1 ? '' : 's'} and ${savedN} saved result${savedN === 1 ? '' : 's'}? Your original files are not touched, but dropping them again will re-scan them with the AI.`)) return;
       for (const i of state.items) if (i.thumbUrl) URL.revokeObjectURL(i.thumbUrl);
       state.items = [];
       state.queue = [];
+      state.thumbQueue = [];
       state.seen = new Set();
+      state.saved = {};
+      try { localStorage.removeItem(RESULTS_KEY); } catch { /* ignore */ }
       render();
     };
     renderNow();
+    {
+      const n = Object.keys(state.saved).length;
+      if (n) toast(`${n} saved result${n === 1 ? '' : 's'} found — drop the same photos to restore them without re-scanning`);
+    }
   </script>
 </body>
 </html>
